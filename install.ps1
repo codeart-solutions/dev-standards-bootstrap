@@ -1,9 +1,9 @@
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.0/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.ps1 | iex
 # Com argumentos:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.0/install.ps1))) -WithEcc
-#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.6.0
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.ps1))) -WithEcc
+#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.6.1
 #
 # O token nunca vai para o argv. Validação via Invoke-WebRequest com header em objeto Hashtable.
 # O wrapper & { param(...) } @args permite irm|iex e & (ScriptBlock) -WithEcc.
@@ -22,7 +22,7 @@ $ErrorActionPreference = 'Stop'
 
 $PackageName = '@codeart-solutions/dev-standards'
 # Troque $KitVersion junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-$KitVersion = '2.6.0'
+$KitVersion = '2.6.1'
 $PackageMetaUrl = 'https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 $PackagesRegistry = 'https://npm.pkg.github.com'
 $ScopeRegistryKey = '@codeart-solutions:registry'
@@ -63,6 +63,20 @@ function Get-RegistryStatusMessage {
   }
 }
 
+function Normalize-PackageToken {
+  param([AllowNull()][string]$Token)
+  if ([string]::IsNullOrEmpty($Token)) { return '' }
+  # Strip control + separator Unicode (ZWSP/NBSP/CRLF). Trim() alone leaves ZWSP → false 401.
+  return [regex]::Replace($Token, '[\p{C}\p{Z}]', '')
+}
+
+function Test-PackageTokenFormat {
+  param([AllowNull()][string]$Token)
+  if ([string]::IsNullOrEmpty($Token)) { return $false }
+  # Sem filtro de prefixo — classic, OAuth, installation e hex antigo (≥30).
+  return [bool]($Token -match '^[A-Za-z0-9_]{30,}$')
+}
+
 function Read-NpmrcValue {
   param(
     [string]$Path,
@@ -74,7 +88,7 @@ function Read-NpmrcValue {
     if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
     $prefix = "$Key="
     if ($trimmed.StartsWith($prefix)) {
-      return $trimmed.Substring($prefix.Length)
+      return (Normalize-PackageToken -Token $trimmed.Substring($prefix.Length))
     }
   }
   return $null
@@ -87,6 +101,7 @@ function Merge-UserNpmrc {
     [Parameter(Mandatory = $true)]
     [string]$Token
   )
+  $clean = Normalize-PackageToken -Token $Token
   $newline = if ($null -ne $Current -and $Current.Contains("`r`n")) { "`r`n" } else { "`n" }
   $kept = [System.Collections.Generic.List[string]]::new()
   if ($null -ne $Current -and $Current.Length -gt 0) {
@@ -99,38 +114,54 @@ function Merge-UserNpmrc {
     }
   }
   [void]$kept.Add("$ScopeRegistryKey=$PackagesRegistry")
-  [void]$kept.Add("$AuthTokenKey=$Token")
+  [void]$kept.Add("$AuthTokenKey=$clean")
   return (($kept -join $newline) + $newline)
 }
 
 function Test-RegistryToken {
   param([Parameter(Mandatory = $true)][string]$Token)
-  # Header em Hashtable — não passa pelo argv do processo.
-  $headers = @{ Authorization = "Bearer $Token" }
+  $clean = Normalize-PackageToken -Token $Token
+  $headers = $null
+  # Aspas/lixo que sobra após normalize → rejeita antes do IWR (FormatException vazava Bearer).
+  if (-not (Test-PackageTokenFormat -Token $clean)) {
+    $clean = $null
+    throw 'Token em formato inválido (esperado [A-Za-z0-9_] com pelo menos 30 caracteres, sem aspas).'
+  }
+  # Bearer — mesmo scheme que npm usa para //registry/:_authToken (não Basic).
+  # Accept alinhado ao npm; MaximumRedirection 0 evita strip do Authorization no redirect.
+  $headers = @{
+    Authorization = "Bearer $clean"
+    Accept = 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*'
+  }
   try {
-    $response = Invoke-WebRequest -Uri $PackageMetaUrl -Headers $headers -Method Get -UseBasicParsing
+    $response = Invoke-WebRequest -Uri $PackageMetaUrl -Headers $headers -Method Get -UseBasicParsing -MaximumRedirection 0
     return [int]$response.StatusCode
   } catch {
-    $resp = $_.Exception.Response
-    if ($null -ne $resp) {
-      try { return [int]$resp.StatusCode } catch { return [int]$resp.StatusCode.value__ }
+    # StrictMode-safe: Response pode não existir (header inválido / rede).
+    # Nunca relançar a exceção original — Message pode conter "Bearer <token>".
+    $respProp = $_.Exception.PSObject.Properties['Response']
+    if ($null -eq $respProp -or $null -eq $respProp.Value) {
+      throw "Falha ao validar o token no GitHub Packages (sem resposta HTTP). PAT: $PatCreateUrl"
     }
-    throw
+    $resp = $respProp.Value
+    try { return [int]$resp.StatusCode } catch { return [int]$resp.StatusCode.value__ }
+  } finally {
+    $clean = $null
+    if ($null -ne $headers) { $headers.Clear() }
   }
 }
 
 function Read-GitHubToken {
   Write-Host -NoNewline 'Token do GitHub Packages (não será exibido): '
   $secure = Read-Host -AsSecureString
-  $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+  # NetworkCredential: confiável em PS 5.1 e 7 (evita PtrToStringAuto / BSTR truncado).
   try {
-    $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    $plain = [System.Net.NetworkCredential]::new('', $secure).Password
   } finally {
-    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     $secure.Dispose()
   }
   if ($null -eq $plain) { return '' }
-  return $plain.Trim()
+  return (Normalize-PackageToken -Token $plain)
 }
 
 function Assert-NodeAvailable {
@@ -207,12 +238,15 @@ function Test-ExistingAuthValid {
   if (-not $existing) { return $false }
   $registry = Read-NpmrcValue -Path $Path -Key $ScopeRegistryKey
   if ($registry -and $registry -ne $PackagesRegistry) { return $false }
+  # Formato inválido / falha de rede → sem auth válida (segue para o prompt), igual ao sh.
   try {
     $code = Test-RegistryToken -Token $existing
+    return ($code -eq 200 -or $code -eq 201 -or $code -eq 204)
+  } catch {
+    return $false
   } finally {
     $existing = $null
   }
-  return ($code -eq 200 -or $code -eq 201 -or $code -eq 204)
 }
 
 function Invoke-KitInstall {

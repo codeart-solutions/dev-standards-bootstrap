@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.0/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --with-ecc
-#   curl -fsSL .../install.sh | sh -s -- --version 2.6.0
+#   curl -fsSL .../install.sh | sh -s -- --version 2.6.1
 #
 # Não passa o token no argv. Validação via curl --config - (header só no stdin).
 
@@ -11,7 +11,7 @@ set -eu
 
 PACKAGE_NAME='@codeart-solutions/dev-standards'
 # Troque KIT_VERSION junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-KIT_VERSION='2.6.0'
+KIT_VERSION='2.6.1'
 PACKAGE_META_URL='https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 PACKAGES_REGISTRY='https://npm.pkg.github.com'
 SCOPE_REGISTRY_KEY='@codeart-solutions:registry'
@@ -47,17 +47,49 @@ status_message() {
   esac
 }
 
+# Remove artefatos de clipboard (CRLF, ZWSP, NBSP, controles). PAT não tem whitespace.
+# Sem isso, Bearer difere do .npmrc manual e o registry responde 401 falso.
+# POSIX: printf octal only (no \x — quebra sed no Git Bash/Windows).
+normalize_package_token() {
+  # tr: controles/ASCII ws; sed: UTF-8 clipboard junk via octal byte sequences.
+  printf '%s' "$1" | tr -d '\000-\037\177\r\n\t\f\v ' | sed "$(
+    printf 's|%s||g;s|%s||g;s|%s||g;s|%s||g;s|%s||g;s|%s||g;s|%s||g;s|%s||g;s|%s||g' \
+      "$(printf '\342\200\213')" \
+      "$(printf '\342\200\214')" \
+      "$(printf '\342\201\240')" \
+      "$(printf '\342\200\257')" \
+      "$(printf '\342\200\250')" \
+      "$(printf '\343\200\200')" \
+      "$(printf '\302\255')" \
+      "$(printf '\302\240')" \
+      "$(printf '\357\273\277')"
+  )"
+}
+
+# Formato após normalizar: só [A-Za-z0-9_], mín. 30 (classic/OAuth/installation/hex). Nunca ecoa o valor.
+is_valid_package_token() {
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_]{30,}$'
+}
+
 # Valida o token sem colocá-lo no argv: o header vai só no stdin do --config.
+# Formato inválido → "invalid_format" (nunca 401); existing_token_ok trata como sem auth.
 validate_token() {
-  token=$1
+  token=$(normalize_package_token "$1")
+  if ! is_valid_package_token "$token"; then
+    token=''
+    printf '%s\n' "invalid_format"
+    return 0
+  fi
   # Escapa aspas/barra para o formato de --config do curl.
   escaped=$(printf '%s' "$token" | sed 's/\\/\\\\/g; s/"/\\"/g')
   code=$(
-    printf 'header = "Authorization: Bearer %s"\n' "$escaped" | curl -sS -o /dev/null -w '%{http_code}' \
+    printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"\n' "$escaped" | curl -sS -o /dev/null -w '%{http_code}' \
       --config - \
+      --max-redirs 0 \
       "$PACKAGE_META_URL" || true
   )
   escaped=''
+  token=''
   printf '%s\n' "$code"
 }
 
@@ -104,6 +136,7 @@ merge_npmrc() {
       printf '%s\n' "$trimmed" >> "$tmp"
     done < "$current_file"
   fi
+  token=$(normalize_package_token "$token")
   printf '%s=%s\n' "$SCOPE_REGISTRY_KEY" "$PACKAGES_REGISTRY" >> "$tmp"
   printf '%s=%s\n' "$AUTH_TOKEN_KEY" "$token" >> "$tmp"
   mv "$tmp" "$out_file"
@@ -151,7 +184,7 @@ prompt_token() {
   fi
 
   printf '\n' > "$tty"
-  token=$(printf '%s' "$token" | tr -d '\r')
+  token=$(normalize_package_token "$token")
   printf '%s' "$token"
 }
 
@@ -230,6 +263,11 @@ main() {
   code=$(validate_token "$token")
   case $code in
     200|201|204) ;;
+    invalid_format)
+      printf '%s\n' "Token em formato inválido (esperado [A-Za-z0-9_] com pelo menos 30 caracteres, sem aspas)." >&2
+      token=''
+      exit 2
+      ;;
     *)
       status_message "$code" >&2
       token=''
