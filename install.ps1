@@ -1,9 +1,9 @@
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.ps1 | iex
 # Com argumentos:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.ps1))) -WithEcc
-#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.6.1
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.ps1))) -WithEcc
+#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.7.0
 #
 # O token nunca vai para o argv. Validação via Invoke-WebRequest com header em objeto Hashtable.
 # O wrapper & { param(...) } @args permite irm|iex e & (ScriptBlock) -WithEcc.
@@ -22,7 +22,7 @@ $ErrorActionPreference = 'Stop'
 
 $PackageName = '@codeart-solutions/dev-standards'
 # Troque $KitVersion junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-$KitVersion = '2.6.1'
+$KitVersion = '2.7.0'
 $PackageMetaUrl = 'https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 $PackagesRegistry = 'https://npm.pkg.github.com'
 $ScopeRegistryKey = '@codeart-solutions:registry'

@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.6.1/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --with-ecc
-#   curl -fsSL .../install.sh | sh -s -- --version 2.6.1
+#   curl -fsSL .../install.sh | sh -s -- --version 2.7.0
 #
 # Não passa o token no argv. Validação via curl --config - (header só no stdin).
 
@@ -11,7 +11,7 @@ set -eu
 
 PACKAGE_NAME='@codeart-solutions/dev-standards'
 # Troque KIT_VERSION junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-KIT_VERSION='2.6.1'
+KIT_VERSION='2.7.0'
 PACKAGE_META_URL='https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 PACKAGES_REGISTRY='https://npm.pkg.github.com'
 SCOPE_REGISTRY_KEY='@codeart-solutions:registry'
