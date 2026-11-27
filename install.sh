@@ -1,9 +1,11 @@
 #!/usr/bin/env sh
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.1/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --with-ecc
-#   curl -fsSL .../install.sh | sh -s -- --version 2.7.0
+#   curl -fsSL .../install.sh | sh -s -- --version 2.7.1
+# CI / cloud agent (sem terminal): exporte NODE_AUTH_TOKEN (PAT com read:packages) antes de rodar.
+# O token do ambiente é validado, não é pedido nem ecoado e não é gravado em disco nem no repo.
 #
 # Não passa o token no argv. Validação via curl --config - (header só no stdin).
 
@@ -11,7 +13,7 @@ set -eu
 
 PACKAGE_NAME='@codeart-solutions/dev-standards'
 # Troque KIT_VERSION junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-KIT_VERSION='2.7.0'
+KIT_VERSION='2.7.1'
 PACKAGE_META_URL='https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 PACKAGES_REGISTRY='https://npm.pkg.github.com'
 SCOPE_REGISTRY_KEY='@codeart-solutions:registry'
@@ -234,6 +236,71 @@ run_kit_install() {
   npx -y "${PACKAGE_NAME}@${KIT_VERSION}" install "$@"
 }
 
+# Igual ao run_kit_install, mas troca o subshell pelo npx (exec): o kill do trap alcança o npx.
+run_kit_install_exec() {
+  printf '%s\n' "Instalando ${PACKAGE_NAME}@${KIT_VERSION}…" >&2
+  exec npx -y "${PACKAGE_NAME}@${KIT_VERSION}" install "$@"
+}
+
+# NODE_AUTH_TOKEN do ambiente: sem prompt, sem gravar o token. O npx lê um userconfig temporário
+# (cópia do ~/.npmrc sem as chaves do escopo + referência ${NODE_AUTH_TOKEN}), removido ao sair.
+# A cópia pode ter tokens de outros registries: some também em HUP/INT/TERM, e o script sai com 128+sinal
+# (um trap por sinal; um trap só com "rm" engoliria o sinal e sairia 0). O npx roda em segundo plano com
+# "wait" para o trap valer na hora, e não depois de o npx terminar.
+cleanup_scratch() {
+  if [ -n "${scratch:-}" ]; then
+    rm -rf "$scratch"
+  fi
+}
+
+stop_install_child() {
+  if [ -n "${install_pid:-}" ]; then
+    kill -TERM "$install_pid" 2>/dev/null || true
+    wait "$install_pid" 2>/dev/null || true
+    install_pid=''
+  fi
+}
+
+on_install_signal() {
+  signal_exit=$1
+  stop_install_child
+  cleanup_scratch
+  trap - EXIT
+  exit "$signal_exit"
+}
+
+install_with_env_token() {
+  NODE_AUTH_TOKEN=$1
+  export NODE_AUTH_TOKEN
+  shift
+  file=$(npmrc_path)
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/team-standards.XXXXXX")
+  install_pid=''
+  trap 'cleanup_scratch' EXIT
+  trap 'on_install_signal 129' HUP
+  trap 'on_install_signal 130' INT
+  trap 'on_install_signal 143' TERM
+  merge_npmrc "$file" '${NODE_AUTH_TOKEN}' "$scratch/npmrc"
+  printf '%s\n' "Usando NODE_AUTH_TOKEN do ambiente (sem gravar o token em disco)." >&2
+  status=0
+  # Um "&" sem job control liga o stdin do job a /dev/null, e o npx perderia o terminal (o gcloud.mjs
+  # só instala o gcloud se o stdin for um terminal). "<&0" no job não resolve (o dash já o recebe como
+  # /dev/null), então o stdin original vai por um descritor salvo antes do "&".
+  if ( exec 3<&0 ) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
+  (
+    npm_config_userconfig="$scratch/npmrc"
+    export npm_config_userconfig
+    run_kit_install_exec "$@" <&3 3<&-
+  ) &
+  install_pid=$!
+  exec 3<&-
+  wait "$install_pid" || status=$?
+  install_pid=''
+  cleanup_scratch
+  trap - EXIT HUP INT TERM
+  return "$status"
+}
+
 write_and_install() {
   token=$1
   shift
@@ -249,6 +316,25 @@ write_and_install() {
 main() {
   require_node
   file=$(npmrc_path)
+  env_token=$(normalize_package_token "${NODE_AUTH_TOKEN:-}")
+  if [ -n "$env_token" ]; then
+    code=$(validate_token "$env_token")
+    case $code in
+      200|201|204) ;;
+      invalid_format)
+        printf '%s\n' "NODE_AUTH_TOKEN em formato inválido (esperado [A-Za-z0-9_] com pelo menos 30 caracteres, sem aspas)." >&2
+        env_token=''
+        exit 2
+        ;;
+      *)
+        status_message "$code" >&2
+        env_token=''
+        exit 2
+        ;;
+    esac
+    install_with_env_token "$env_token" "$@"
+    return $?
+  fi
   if existing_token_ok "$file"; then
     printf '%s\n' "Auth válida já presente em ${file}; pulando o pedido de token." >&2
     ensure_scope_registry "$file"

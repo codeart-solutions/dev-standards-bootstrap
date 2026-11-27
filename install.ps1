@@ -1,9 +1,11 @@
 # Bootstrap autocontido do @codeart-solutions/dev-standards.
 # Uso (após publicação do repo público; URL pinada por tag — ver BOOTSTRAP_PUBLIC_BASE):
-#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.1/install.ps1 | iex
 # Com argumentos:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.0/install.ps1))) -WithEcc
-#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.7.0
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/codeart-solutions/dev-standards-bootstrap/v2.7.1/install.ps1))) -WithEcc
+#   & ([scriptblock]::Create((irm .../install.ps1))) -Version 2.7.1
+# CI / cloud agent (sem terminal): defina $env:NODE_AUTH_TOKEN (PAT com read:packages) antes de rodar.
+# O token do ambiente é validado, não é pedido nem ecoado e não é gravado em disco nem no repo.
 #
 # O token nunca vai para o argv. Validação via Invoke-WebRequest com header em objeto Hashtable.
 # O wrapper & { param(...) } @args permite irm|iex e & (ScriptBlock) -WithEcc.
@@ -22,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 
 $PackageName = '@codeart-solutions/dev-standards'
 # Troque $KitVersion junto com package.json / BOOTSTRAP_PUBLIC_BASE.
-$KitVersion = '2.7.0'
+$KitVersion = '2.7.1'
 $PackageMetaUrl = 'https://npm.pkg.github.com/@codeart-solutions%2fdev-standards'
 $PackagesRegistry = 'https://npm.pkg.github.com'
 $ScopeRegistryKey = '@codeart-solutions:registry'
@@ -151,6 +153,13 @@ function Test-RegistryToken {
   }
 }
 
+# Sem terminal o Read-Host leria o stdin (ou travaria): falha alto e com mensagem clara.
+function Assert-TerminalAvailable {
+  if ([Console]::IsInputRedirected) {
+    throw 'Sem terminal para pedir o token. Configure ~/.npmrc (ou NODE_AUTH_TOKEN) e rode de novo, ou execute em um TTY.'
+  }
+}
+
 function Read-GitHubToken {
   Write-Host -NoNewline 'Token do GitHub Packages (não será exibido): '
   $secure = Read-Host -AsSecureString
@@ -259,14 +268,194 @@ function Invoke-KitInstall {
   }
 }
 
+function Test-UnixPlatform {
+  return ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix)
+}
+
+# pwsh no Linux/macOS cria com umask 022 (755/644): o scratch tem cópia do ~/.npmrc, então fica 700/600.
+# No Windows o diretório temporário do usuário já é privado por ACL.
+function Set-PrivateMode {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [switch]$Directory
+  )
+  if (-not (Test-UnixPlatform)) { return }
+  $mode = if ($Directory) { '700' } else { '600' }
+  if ('System.IO.UnixFileMode' -as [type]) {
+    $flags = if ($Directory) { 'UserRead, UserWrite, UserExecute' } else { 'UserRead, UserWrite' }
+    [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode]$flags)
+  } else {
+    & chmod $mode $Path
+    if ($LASTEXITCODE -ne 0) { throw "chmod $mode falhou em $Path." }
+  }
+}
+
+function New-PrivateScratch {
+  $path = Join-Path ([System.IO.Path]::GetTempPath()) ('team-standards-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $path -Force | Out-Null
+  Set-PrivateMode -Path $path -Directory
+  return $path
+}
+
+function Write-PrivateFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Content
+  )
+  New-Item -ItemType File -Path $Path -Force | Out-Null
+  Set-PrivateMode -Path $Path
+  [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding $false))
+}
+
+# SIGINT/SIGTERM/SIGHUP no pwsh Linux/macOS não passam pelo finally e o host sairia 0 (Ctrl+C) ou
+# deixaria o scratch para trás (SIGTERM). O handler apaga o scratch, encerra o npx e sai com 128+sinal.
+# Em C# porque o handler roda fora do runspace do PowerShell.
+function Enable-SignalCleanup {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  if (-not (Test-UnixPlatform)) { return $false }
+  try {
+    if (-not ('TeamStandardsSignalGuard' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class TeamStandardsSignalGuard {
+  private static string scratch;
+  private static PosixSignalRegistration[] registrations;
+  private static volatile int pending;
+  private static readonly object gate = new object();
+  private static bool cleaned;
+
+  public static int Pending { get { return pending; } }
+
+  public static void Arm(string path) {
+    scratch = path;
+    registrations = new PosixSignalRegistration[] {
+      Register(PosixSignal.SIGHUP, 129),
+      Register(PosixSignal.SIGINT, 130),
+      Register(PosixSignal.SIGTERM, 143)
+    };
+  }
+
+  private static PosixSignalRegistration Register(PosixSignal signal, int exitCode) {
+    return PosixSignalRegistration.Create(signal, context => {
+      pending = exitCode;
+      context.Cancel = true;
+      Cleanup();
+      Environment.Exit(exitCode);
+    });
+  }
+
+  // Sob o lock: com o sinal no grupo inteiro o npx morre junto, o script volta ao finally e o Disarm
+  // chega enquanto o handler ainda espera o pkill. O Disarm espera aqui e só sai depois do scratch apagado.
+  private static void Cleanup() {
+    lock (gate) {
+      if (cleaned) return;
+      try {
+        Process.Start(new ProcessStartInfo("pkill", "-TERM -P " + Environment.ProcessId) { UseShellExecute = false })?.WaitForExit(2000);
+      } catch (Exception) { }
+      try {
+        if (scratch != null && Directory.Exists(scratch)) Directory.Delete(scratch, true);
+      } catch (Exception) { }
+      cleaned = true;
+    }
+  }
+
+  public static void Disarm() {
+    if (registrations != null) {
+      foreach (PosixSignalRegistration registration in registrations) registration.Dispose();
+    }
+    registrations = null;
+    if (pending != 0) {
+      Cleanup();
+      Environment.Exit(pending);
+    }
+    lock (gate) { scratch = null; }
+  }
+}
+'@
+    }
+    [TeamStandardsSignalGuard]::Arm($Path)
+    return $true
+  } catch {
+    Write-Warning 'Não foi possível instalar o tratamento de sinais; o temporário só é apagado na saída normal.'
+    return $false
+  }
+}
+
+function Disable-SignalCleanup {
+  if ('TeamStandardsSignalGuard' -as [type]) {
+    [TeamStandardsSignalGuard]::Disarm()
+  }
+}
+
+# NODE_AUTH_TOKEN do ambiente: sem prompt, sem gravar o token. O npx lê um userconfig temporário
+# (cópia do ~/.npmrc sem as chaves do escopo + referência ${NODE_AUTH_TOKEN}), removido ao sair.
+function Invoke-KitInstallWithEnvToken {
+  param(
+    [Parameter(Mandatory = $true)][string]$Token,
+    [Parameter(Mandatory = $true)][string]$Path
+  )
+  $scratch = $null
+  $guarded = $false
+  $savedUserConfig = $env:npm_config_userconfig
+  $savedToken = $env:NODE_AUTH_TOKEN
+  try {
+    $scratch = New-PrivateScratch
+    $guarded = Enable-SignalCleanup -Path $scratch
+    $current = $null
+    if (Test-Path -LiteralPath $Path) {
+      $current = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+    }
+    $merged = Merge-UserNpmrc -Current $current -Token '${NODE_AUTH_TOKEN}'
+    $userconfig = Join-Path $scratch 'npmrc'
+    Write-PrivateFile -Path $userconfig -Content $merged
+    $env:NODE_AUTH_TOKEN = $Token
+    $env:npm_config_userconfig = $userconfig
+    Write-Host 'Usando NODE_AUTH_TOKEN do ambiente (sem gravar o token em disco).'
+    Invoke-KitInstall
+  } finally {
+    if ($guarded) { Disable-SignalCleanup }
+    $env:NODE_AUTH_TOKEN = $savedToken
+    $env:npm_config_userconfig = $savedUserConfig
+    if ($scratch -and (Test-Path -LiteralPath $scratch)) {
+      Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Invoke-EnvTokenBootstrap {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $envToken = Normalize-PackageToken -Token $env:NODE_AUTH_TOKEN
+  if (-not $envToken) { return $false }
+  try {
+    if (-not (Test-PackageTokenFormat -Token $envToken)) {
+      throw 'NODE_AUTH_TOKEN em formato inválido (esperado [A-Za-z0-9_] com pelo menos 30 caracteres, sem aspas).'
+    }
+    $status = Test-RegistryToken -Token $envToken
+    if ($status -ne 200 -and $status -ne 201 -and $status -ne 204) {
+      throw (Get-RegistryStatusMessage -Status $status)
+    }
+    Invoke-KitInstallWithEnvToken -Token $envToken -Path $Path | Out-Host
+  } finally {
+    $envToken = $null
+  }
+  return $true
+}
+
 Assert-NodeAvailable
 $npmrc = Get-NpmrcPath
 
-if (Test-ExistingAuthValid -Path $npmrc) {
+if (Invoke-EnvTokenBootstrap -Path $npmrc) {
+  # Auth veio do ambiente; nada a pedir nem gravar.
+} elseif (Test-ExistingAuthValid -Path $npmrc) {
   Write-Host "Auth válida já presente em $npmrc; pulando o pedido de token."
   Ensure-ScopeRegistry -Path $npmrc
   Invoke-KitInstall
 } else {
+  Assert-TerminalAvailable
   $token = Read-GitHubToken
   if (-not $token) {
     throw 'Token vazio. Nada foi instalado.'
